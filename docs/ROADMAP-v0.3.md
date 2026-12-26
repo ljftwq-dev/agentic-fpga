@@ -13,7 +13,7 @@ The software stack — data pipelines → signals → execution → risk → nig
 |---|---|---|
 | 0.0.1 | Toolchain + official example PASS | ✅ done 2026-09-27 |
 | 0.1.0 | EMA+RSI kernel; agentic loop; CPU vs RTL benchmark | 🚧 semester goal (unchanged) |
-| 0.2.x | **ITCH 5.0 feed handler** + order book kernel (fixed-point). Golden Python reference model delivered early: `itch5/` — parser + builders + shadow book + stats CLI, 12/12 tests, 700-case fuzz clean | ✅ golden model 2026-10-28 · FPGA side = winter |
+| 0.2.x | **ITCH 5.0 feed handler** + order book kernel (fixed-point). Golden Python reference model delivered early: `itch5/` — parser + builders + shadow book + stats CLI, covering all 24 message types of the spec (test and validation status: README) | ✅ golden model 2026-10-28 · FPGA side = winter |
 | 0.3.x | **Host bridge**: FPGA/WSL side feeds the live Python executor (order-placing stack already running in production for the paper account) — tick-to-trade demo with measured end-to-end latency | winter–spring |
 | 1.0.0 | Tradeable tool | north star |
 
@@ -34,7 +34,7 @@ revenue-model → surprise signal  ──►  ITCH feed → FPGA book → trigge
 ## Next actions (in order)
 
 1. [ ] 0.1.0 as planned: EMA+RSI agentic loop (semester goal, unaffected by this redirect)
-2. [ ] Validate `itch5/` against a real NASDAQ TotalView sample file (`python -m itch5.stats <file>`) — parser is synthetic-tested only until this happens
+2. [x] 2026-12-26: `python -m itch5.stats` parses NASDAQ's ITCH 5.0 test file `ex20101224.TEST_ITCH_50` end to end (12,012 messages). Doing it surfaced and fixed the missing `R`/`I`/`N`/`O` message types and the two-NUL-byte layout of the sample files (see CHANGELOG). Still open: a full production-day sample such as `01302019.NASDAQ_ITCH50`
 3. [ ] Bambu C kernel: parse the core ITCH message set (S/A/E/C/X/D/U) in HLS-friendly C, co-simulated against `itch5` as the golden model — the same cross-check discipline as our econometrics pipeline (R↔Python), now software↔hardware
 4. [ ] Fixed-point order book levels in C → RTL, diffed against `itch5.book.ShadowBook`
 5. [ ] Host bridge prototype: shared-memory/UDP link into the live paper executor, measure end-to-end latency vs. pure-Python path
