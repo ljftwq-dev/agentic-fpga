@@ -13,21 +13,24 @@ import re
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import itch5
 from itch5 import builders, spec
-from itch5.book import ShadowBook
+from itch5.book import BookError, ShadowBook
 from itch5.parser import (
     ItchParserError,
-    detect_nul_pad,
+    is_binaryfile,
+    iter_binaryfile,
     iter_messages,
     parse_message,
 )
 from itch5.stats import main as stats_main
+from itch5.trace import format_message, iter_trace
+from itch5.trace import main as trace_main
 
 NS_10AM = 10 * 3600 * 10**9
 
@@ -206,6 +209,15 @@ def opaque(mtype, body=None):
     return builders.header(mtype) + body
 
 
+def binaryfile(msgs, zero=False) -> bytes:
+    """NASDAQ sample-file layout: a 2-byte length in front of every message.
+
+    zero=True writes zeros instead of lengths, the way the older test file
+    ex20101224.TEST_ITCH_50 does.
+    """
+    return b"".join((0 if zero else len(m)).to_bytes(2, "big") + m for m in msgs)
+
+
 def random_int(rng, nbytes):
     return rng.getrandbits(8 * nbytes)
 
@@ -287,34 +299,42 @@ def random_decoded(rng):
 class NaiveBook:
     """Independent re-implementation of the shadow book (differential oracle).
 
-    Keeps only per-order state and recomputes levels from scratch.
+    Keeps only per-order state, recomputes levels from scratch, and applies
+    the same four fault rules as book.py.
     """
 
     def __init__(self):
         self.orders = {}
-        self.unresolved = 0
+        self.unresolved = self.duplicates = self.clamped = self.rejected = 0
 
     def apply(self, m):
         t = m["type"]
         ref = m.get("order_ref", m.get("orig_ref"))
         if t in ("A", "F"):
+            if m["shares"] == 0 or m["price"] == 0:
+                self.rejected += 1
+                return
+            self.duplicates += ref in self.orders
             self.orders[ref] = {"side": m["side"], "shares": m["shares"],
                                 "stock": m["stock"], "price": m["price"]}
         elif ref not in self.orders:
             self.unresolved += 1
-        elif t in ("E", "C"):
+        elif t in ("E", "C", "X"):
+            asked = m["cancel_shares"] if t == "X" else m["exec_shares"]
+            self.clamped += asked > self.orders[ref]["shares"]
             self.orders[ref]["shares"] = max(
-                0, self.orders[ref]["shares"] - m["exec_shares"])
-        elif t == "X":
-            self.orders[ref]["shares"] = max(
-                0, self.orders[ref]["shares"] - m["cancel_shares"])
+                0, self.orders[ref]["shares"] - asked)
         elif t == "D":
             del self.orders[ref]
         elif t == "U":
             old = self.orders.pop(ref)
-            self.orders[m["new_ref"]] = {
-                "side": old["side"], "shares": m["new_shares"],
-                "stock": old["stock"], "price": m["new_price"]}
+            if m["new_shares"] == 0 or m["new_price"] == 0:
+                self.rejected += 1
+            else:
+                self.duplicates += m["new_ref"] in self.orders
+                self.orders[m["new_ref"]] = {
+                    "side": old["side"], "shares": m["new_shares"],
+                    "stock": old["stock"], "price": m["new_price"]}
         self.orders = {r: o for r, o in self.orders.items() if o["shares"] > 0}
 
     def levels(self):
@@ -326,6 +346,14 @@ class NaiveBook:
             if sym == stock:
                 (bid if side == "B" else ask).extend(lv.items())
         return (max(bid) if bid else None), (min(ask) if ask else None)
+
+    def crossed(self):
+        out = []
+        for stock in sorted({s for s, _ in self.levels()}):
+            bb, ba = self.bbo(stock)
+            if bb and ba and bb[0] >= ba[0]:
+                out.append(stock)
+        return out
 
 
 def aggregate(orders):
@@ -347,9 +375,14 @@ def assert_book_consistent(test, bk):
     test.assertEqual(dense(bk.levels), aggregate(bk.orders))
     for o in bk.orders.values():
         test.assertGreater(o["shares"], 0)
+        test.assertGreater(o["price"], 0)
     for lv in bk.levels.values():
         for shares in lv.values():
             test.assertGreater(shares, 0)
+
+
+def counters(bk):
+    return bk.unresolved, bk.duplicates, bk.clamped, bk.rejected
 
 
 class TestSpecTable(unittest.TestCase):
@@ -404,8 +437,10 @@ class TestRoundtrip(unittest.TestCase):
 
     def test_add_order_with_empty_mpid_is_a_plain_add_order(self):
         # builder convention: an empty MPID means "no attribution" -> type A
-        self.assertEqual(builders.add_order(7, "S", 50, "MSFT", 415250, mpid=""),
-                         builders.add_order(7, "S", 50, "MSFT", 415250))
+        self.assertEqual(
+            builders.add_order(7, "S", 50, "MSFT", 415250, mpid=""),
+            builders.add_order(7, "S", 50, "MSFT", 415250),
+        )
         self.assertEqual(builders.add_order(7, "S", 50, "MSFT", 415250)[0:1], b"A")
 
     def test_replace_roundtrip(self):
@@ -466,10 +501,16 @@ class TestRoundtrip(unittest.TestCase):
                     self.assertEqual(msg[key], value)
 
     def test_stock_directory_decodes(self):
-        buf = builders.stock_directory("AAPL", market_category="Q",
-                                       round_lot_size=100, issue_sub_type="  ",
-                                       ipo_flag="N", luld_tier="1",
-                                       etp_leverage_factor=3, inverse="Y")
+        buf = builders.stock_directory(
+            "AAPL",
+            market_category="Q",
+            round_lot_size=100,
+            issue_sub_type="  ",
+            ipo_flag="N",
+            luld_tier="1",
+            etp_leverage_factor=3,
+            inverse="Y",
+        )
         msg = parse_message(buf, 0)
         self.assertEqual(msg["type"], "R")
         self.assertEqual(msg["stock"], "AAPL")
@@ -502,15 +543,18 @@ class TestRoundtrip(unittest.TestCase):
                 msgs = list(iter_messages(stream))
                 self.assertEqual([m["type"] for m in msgs], ["A", mtype, "D"])
                 self.assertEqual(msgs[1]["_len"], spec.LENGTHS[mtype])
-                self.assertEqual(msgs[2]["_off"],
-                                 spec.LENGTHS["A"] + spec.LENGTHS[mtype])
+                self.assertEqual(
+                    msgs[2]["_off"], spec.LENGTHS["A"] + spec.LENGTHS[mtype]
+                )
                 self.assertEqual(set(msgs[1]), HEADER_KEYS | {"_off", "_len"})
 
     def test_stream_offsets(self):
-        stream = (builders.system_event("O")
-                  + builders.add_order(1, "B", 100, "AAPL", 301500)
-                  + builders.order_executed(1, 40, 1)
-                  + builders.order_delete(1))
+        stream = (
+            builders.system_event("O")
+            + builders.add_order(1, "B", 100, "AAPL", 301500)
+            + builders.order_executed(1, 40, 1)
+            + builders.order_delete(1)
+        )
         msgs = list(iter_messages(stream))
         self.assertEqual([m["type"] for m in msgs], ["S", "A", "E", "D"])
         self.assertEqual(msgs[0]["_off"], 0)
@@ -525,8 +569,8 @@ class TestRoundtrip(unittest.TestCase):
         self.assertEqual(msgs[0]["_off"], spec.LENGTHS["S"])
 
 
-class TestFraming(unittest.TestCase):
-    """Raw streams vs. the NUL-padded layout of NASDAQ's public sample files."""
+class TestBinaryFile(unittest.TestCase):
+    """NASDAQ sample files: a 2-byte big-endian length in front of every message."""
 
     def setUp(self):
         self.msgs = [builders.system_event("O"),
@@ -534,36 +578,60 @@ class TestFraming(unittest.TestCase):
                      builders.add_order(1, "B", 100, "AAPL", 301500),
                      builders.order_delete(1)]
         self.raw = b"".join(self.msgs)
-        self.padded = b"".join(b"\x00\x00" + m for m in self.msgs)
+        self.head = b"\x00\x0cS\x00\x00\x00\x00\x0a\x0a\x60\xaa\xdb\x93O"  # real file
 
-    def test_detect_nul_pad(self):
-        self.assertEqual(detect_nul_pad(self.raw), 0)
-        self.assertEqual(detect_nul_pad(self.padded), 2)
-        self.assertEqual(detect_nul_pad(b"\x00\x00\x00" + self.raw), 3)
-        self.assertEqual(detect_nul_pad(b""), 0)
-        self.assertEqual(detect_nul_pad(b"\x00" * 64), 0)
-        self.assertEqual(detect_nul_pad(b"\x00\x00\x01\x02"), 0)
+    def test_detect(self):
+        self.assertFalse(is_binaryfile(self.raw))
+        self.assertFalse(is_binaryfile(b""))
+        self.assertTrue(is_binaryfile(binaryfile(self.msgs)))
+        self.assertTrue(is_binaryfile(binaryfile(self.msgs, zero=True)))
+        self.assertTrue(is_binaryfile(self.head))
+        # first bytes of the production sample: 00 0c 'S', 00 27 'R'
+        self.assertEqual(self.head[:3], b"\x00\x0cS")
+        self.assertEqual(len(self.msgs[0]), int.from_bytes(self.head[:2], "big"))
 
-    def test_padded_offsets_point_at_the_type_byte(self):
-        msgs = list(iter_messages(self.padded, nul_pad=2))
+    def test_real_lengths(self):
+        framed = binaryfile(self.msgs)
+        msgs = list(iter_binaryfile(framed))
         self.assertEqual([m["type"] for m in msgs], ["S", "R", "A", "D"])
-        off = 2
+        off = 0
         for msg, raw in zip(msgs, self.msgs, strict=True):
-            self.assertEqual(msg["_off"], off)
-            self.assertEqual(self.padded[off:off + len(raw)], raw)
-            off += len(raw) + 2
+            self.assertEqual(msg["_off"], off + 2)
+            self.assertEqual(framed[off:off + 2], len(raw).to_bytes(2, "big"))
+            self.assertEqual(framed[off + 2:off + 2 + len(raw)], raw)
+            off += 2 + len(raw)
+        self.assertEqual(off, len(framed))
 
-    def test_padding_is_opt_in_and_strict(self):
-        # a padded file without opting in, and a raw stream with padding on
+    def test_zero_lengths_of_the_older_test_file(self):
+        for zero in (False, True):
+            with self.subTest(zero=zero):
+                msgs = list(iter_binaryfile(binaryfile(self.msgs, zero=zero)))
+                self.assertEqual([m["_len"] for m in msgs],
+                                 [len(m) for m in self.msgs])
+                self.assertEqual(msgs[2]["order_ref"], 1)
+
+    def test_wrong_length_is_an_error(self):
+        bad = b"\x00\x0d" + self.msgs[0]  # 13, but 'S' is 12 bytes
+        with self.assertRaisesRegex(ItchParserError, "disagrees"):
+            list(iter_binaryfile(bad))
+        with self.assertRaisesRegex(ItchParserError, "truncated length prefix"):
+            list(iter_binaryfile(self.raw[:1]))
+        with self.assertRaisesRegex(ItchParserError, "unknown message type"):
+            list(iter_binaryfile(b"\x00\x0c\x01" + b"\x00" * 11))
+
+    def test_end_of_session_marker(self):
+        framed = binaryfile(self.msgs) + b"\x00\x00"
+        self.assertEqual([m["type"] for m in iter_binaryfile(framed)],
+                         ["S", "R", "A", "D"])
+        # a zero length followed by anything but the end of the file is a message
         with self.assertRaises(ItchParserError):
-            list(iter_messages(self.padded))
+            list(iter_binaryfile(binaryfile(self.msgs) + b"\x00\x00\x00"))
+
+    def test_raw_reader_rejects_the_framed_layout_and_vice_versa(self):
         with self.assertRaises(ItchParserError):
-            list(iter_messages(self.raw, nul_pad=2))
-        # padding may be neither replaced by other bytes nor truncated
+            list(iter_messages(binaryfile(self.msgs)))
         with self.assertRaises(ItchParserError):
-            list(iter_messages(b"\x00\x01" + self.msgs[0], nul_pad=2))
-        with self.assertRaises(ItchParserError):
-            list(iter_messages(self.padded + b"\x00", nul_pad=2))
+            list(iter_binaryfile(self.raw))
 
 
 class TestErrors(unittest.TestCase):
@@ -577,8 +645,10 @@ class TestErrors(unittest.TestCase):
         for mtype in spec.LENGTHS:
             buf = encode(mtype, sample_values(mtype))
             for cut in range(1, len(buf)):
-                with self.subTest(mtype=mtype, cut=cut), \
-                        self.assertRaises(ItchParserError):
+                with (
+                    self.subTest(mtype=mtype, cut=cut),
+                    self.assertRaises(ItchParserError),
+                ):
                     list(iter_messages(buf[:cut]))
         self.assertEqual(list(iter_messages(b"")), [])
 
@@ -619,8 +689,7 @@ class TestFuzz(unittest.TestCase):
     def test_random_bytes_never_crash(self):
         rng = random.Random(20261028)
         for _ in range(500):
-            blob = bytes(rng.randrange(256)
-                         for _ in range(rng.randrange(5, 80)))
+            blob = bytes(rng.randrange(256) for _ in range(rng.randrange(5, 80)))
             try:
                 list(iter_messages(blob))
             except ItchParserError:
@@ -630,8 +699,7 @@ class TestFuzz(unittest.TestCase):
         rng = random.Random(42)
         for _ in range(200):
             head = builders.add_order(1, "B", 10, "AAPL", 301500)
-            tail = bytes(rng.randrange(256)
-                         for _ in range(rng.randrange(1, 30)))
+            tail = bytes(rng.randrange(256) for _ in range(rng.randrange(1, 30)))
             try:
                 list(iter_messages(head + tail))
             except ItchParserError:
@@ -640,16 +708,16 @@ class TestFuzz(unittest.TestCase):
     def test_random_garbage_never_crash_in_either_framing(self):
         rng = random.Random(777)
         for _ in range(300):
-            blob = bytes(rng.randrange(256)
-                         for _ in range(rng.randrange(1, 120)))
-            for pad in (0, detect_nul_pad(blob)):
+            blob = bytes(rng.randrange(256) for _ in range(rng.randrange(1, 120)))
+            for reader in (iter_messages, iter_binaryfile):
                 try:
-                    list(iter_messages(blob, nul_pad=pad))
+                    list(reader(blob))
                 except ItchParserError:
                     pass
 
-    def test_builder_roundtrip_streams(self):
-        # 1,000 streams of 1-19 random decoded messages, raw and NUL-padded
+    def test_roundtrip_streams_raw_and_framed(self):
+        # 1,000 streams of 1-19 random decoded messages; parsed raw, with real
+        # length prefixes and with the zero prefixes of the older test file
         rng = random.Random(20261226)
         n_msgs = 0
         for _ in range(1000):
@@ -660,16 +728,15 @@ class TestFuzz(unittest.TestCase):
                 expected.append((off, exp))
                 off += len(buf)
             msgs = list(iter_messages(b"".join(parts)))
-            self.assertEqual([m["_off"] for m in msgs],
-                             [o for o, _ in expected])
+            self.assertEqual([m["_off"] for m in msgs], [o for o, _ in expected])
             for msg, (_, exp) in zip(msgs, expected, strict=True):
                 for key, value in exp.items():
                     self.assertEqual(msg[key], value, msg["_off"])
-            pad = rng.randrange(4)
-            padded = b"".join(b"\x00" * pad + p for p in parts)
-            self.assertEqual(detect_nul_pad(padded), pad)
-            self.assertEqual([m["_off"] for m in iter_messages(padded, nul_pad=pad)],
-                             [o + pad * (i + 1) for i, (o, _) in enumerate(expected)])
+            for zero in (False, True):
+                framed = binaryfile(parts, zero=zero)
+                self.assertTrue(is_binaryfile(framed))
+                self.assertEqual([m["_off"] for m in iter_binaryfile(framed)],
+                                 [o + 2 * (i + 1) for i, (o, _) in enumerate(expected)])
             n_msgs += len(parts)
         self.assertGreaterEqual(n_msgs, 9000)  # ~10k messages actually parsed
 
@@ -693,6 +760,8 @@ class TestShadowBook(unittest.TestCase):
         self.assertEqual(ba, (301700, 150))
         self.assertEqual(bk.levels[("AAPL", "S")][301900], 300)
         assert_book_consistent(self, bk)
+        self.assertEqual(counters(bk), (0, 0, 0, 0))
+        self.assertEqual(bk.crossed(), [])
 
     def test_trades_do_not_touch_book(self):
         bk = ShadowBook()
@@ -706,8 +775,10 @@ class TestShadowBook(unittest.TestCase):
 
     def test_spread(self):
         bk = ShadowBook()
-        bk.apply_stream(builders.add_order(1, "B", 10, "TSLA", 250000)
-                        + builders.add_order(2, "S", 10, "TSLA", 250200))
+        bk.apply_stream(
+            builders.add_order(1, "B", 10, "TSLA", 250000)
+            + builders.add_order(2, "S", 10, "TSLA", 250200)
+        )
         self.assertEqual(bk.spread("TSLA"), 200)
 
     def test_mpid_add_order_feeds_the_book_like_add_order(self):
@@ -717,11 +788,13 @@ class TestShadowBook(unittest.TestCase):
 
     def test_aggregation_at_one_price_and_top_of_book(self):
         bk = ShadowBook()
-        bk.apply_stream(builders.add_order(1, "B", 100, "AAPL", 301500)
-                        + builders.add_order(2, "B", 50, "AAPL", 301500)
-                        + builders.add_order(3, "B", 10, "AAPL", 301400)
-                        + builders.add_order(4, "S", 20, "AAPL", 301700)
-                        + builders.add_order(5, "B", 5, "TSLA", 250000))
+        bk.apply_stream(
+            builders.add_order(1, "B", 100, "AAPL", 301500)
+            + builders.add_order(2, "B", 50, "AAPL", 301500)
+            + builders.add_order(3, "B", 10, "AAPL", 301400)
+            + builders.add_order(4, "S", 20, "AAPL", 301700)
+            + builders.add_order(5, "B", 5, "TSLA", 250000)
+        )
         self.assertEqual(bk.bbo("AAPL"), ((301500, 150), (301700, 20)))
         self.assertEqual(bk.spread("AAPL"), 200)
         self.assertEqual(bk.bbo("TSLA"), ((250000, 5), None))
@@ -741,40 +814,53 @@ class TestShadowBook(unittest.TestCase):
 
     def test_execution_with_price_and_cancel_are_cumulative(self):
         bk = ShadowBook()
-        bk.apply_stream(builders.add_order(1, "S", 100, "AAPL", 301500)
-                        + builders.order_cancel(1, 10)
-                        + builders.order_executed_price(1, 30, 1, "N", 301400)
-                        + builders.order_executed(1, 20, 2))
+        bk.apply_stream(
+            builders.add_order(1, "S", 100, "AAPL", 301500)
+            + builders.order_cancel(1, 10)
+            + builders.order_executed_price(1, 30, 1, "N", 301400)
+            + builders.order_executed(1, 20, 2)
+        )
         self.assertEqual(bk.orders[1]["shares"], 40)
         self.assertEqual(bk.levels[("AAPL", "S")], {301500: 40})
 
     def test_cancel_of_the_remaining_shares_removes_the_level(self):
         bk = ShadowBook()
-        bk.apply_stream(builders.add_order(1, "B", 100, "AAPL", 301500)
-                        + builders.order_cancel(1, 100))
+        bk.apply_stream(
+            builders.add_order(1, "B", 100, "AAPL", 301500)
+            + builders.order_cancel(1, 100)
+        )
         self.assertEqual(dense(bk.levels), {})
 
     def test_zero_share_cancel_and_execution_are_noops(self):
         bk = ShadowBook()
-        bk.apply_stream(builders.add_order(1, "B", 100, "AAPL", 301500)
-                        + builders.order_cancel(1, 0)
-                        + builders.order_executed(1, 0, 1))
+        bk.apply_stream(
+            builders.add_order(1, "B", 100, "AAPL", 301500)
+            + builders.order_cancel(1, 0)
+            + builders.order_executed(1, 0, 1)
+        )
         self.assertEqual(bk.orders[1]["shares"], 100)
-        self.assertEqual(bk.unresolved, 0)
+        self.assertEqual(counters(bk), (0, 0, 0, 0))
 
-    def test_over_execution_is_clamped_to_zero(self):
+    def test_over_execution_is_clamped_to_zero_and_counted(self):
         bk = ShadowBook()
-        bk.apply_stream(builders.add_order(1, "B", 100, "AAPL", 301500)
-                        + builders.order_executed(1, 150, 1))
+        bk.apply_stream(
+            builders.add_order(1, "B", 100, "AAPL", 301500)
+            + builders.order_executed(1, 150, 1)
+        )
         self.assertEqual(bk.orders, {})
         self.assertEqual(dense(bk.levels), {})
+        self.assertEqual(counters(bk), (0, 0, 1, 0))
 
     def test_replace_moves_the_order_and_keeps_side_and_stock(self):
         bk = ShadowBook()
-        bk.apply_stream(builders.add_order(1, "S", 100, "AAPL", 301500)
-                        + builders.order_replace(1, 2, 300, 301900))
-        self.assertEqual(bk.orders, {2: {"side": "S", "shares": 300,
-                                         "stock": "AAPL", "price": 301900}})
+        bk.apply_stream(
+            builders.add_order(1, "S", 100, "AAPL", 301500)
+            + builders.order_replace(1, 2, 300, 301900)
+        )
+        self.assertEqual(
+            bk.orders,
+            {2: {"side": "S", "shares": 300, "stock": "AAPL", "price": 301900}},
+        )
         self.assertEqual(bk.levels, {("AAPL", "S"): {301900: 300}})
 
     def test_replace_of_an_unknown_order_is_ignored(self):
@@ -783,40 +869,107 @@ class TestShadowBook(unittest.TestCase):
         bk.apply(parse_message(builders.order_replace(1, 2, 300, 301900), 0))
         self.assertEqual(bk.orders, {})
         self.assertEqual(dense(bk.levels), {})
-        self.assertEqual(bk.unresolved, 1)
+        self.assertEqual(counters(bk), (1, 0, 0, 0))
+
+    def test_replace_with_nothing_to_place_removes_the_old_order(self):
+        bk = ShadowBook()
+        bk.apply_stream(
+            builders.add_order(1, "B", 100, "AAPL", 301500)
+            + builders.order_replace(1, 2, 0, 301600)
+        )
+        self.assertEqual(bk.orders, {})
+        self.assertEqual(dense(bk.levels), {})
+        self.assertEqual(counters(bk), (0, 0, 0, 1))
 
     def test_modify_and_delete_of_unknown_orders_are_counted(self):
         bk = ShadowBook()
-        bk.apply_stream(builders.order_executed(7, 10, 1)
-                        + builders.order_executed_price(7, 10, 1, "Y", 301500)
-                        + builders.order_cancel(7, 10)
-                        + builders.order_delete(7)
-                        + builders.order_delete(7))
+        bk.apply_stream(
+            builders.order_executed(7, 10, 1)
+            + builders.order_executed_price(7, 10, 1, "Y", 301500)
+            + builders.order_cancel(7, 10)
+            + builders.order_delete(7)
+            + builders.order_delete(7)
+        )
         self.assertEqual(bk.orders, {})
         self.assertEqual(dense(bk.levels), {})
         self.assertEqual(bk.msg_count, 5)
-        self.assertEqual(bk.unresolved, 5)
+        self.assertEqual(counters(bk), (5, 0, 0, 0))
 
     def test_duplicate_add_replaces_instead_of_double_counting(self):
         bk = ShadowBook()
-        bk.apply_stream(builders.add_order(1, "B", 100, "AAPL", 301500)
-                        + builders.add_order(1, "B", 30, "AAPL", 301500))
+        bk.apply_stream(
+            builders.add_order(1, "B", 100, "AAPL", 301500)
+            + builders.add_order(1, "B", 30, "AAPL", 301500)
+        )
         self.assertEqual(bk.orders[1]["shares"], 30)
         self.assertEqual(bk.levels[("AAPL", "B")], {301500: 30})
+        self.assertEqual(counters(bk), (0, 1, 0, 0))
 
-    def test_apply_stream_reads_the_padded_layout(self):
+    def test_replace_onto_a_live_reference_replaces_it(self):
+        bk = ShadowBook()
+        bk.apply_stream(
+            builders.add_order(1, "B", 100, "AAPL", 301500)
+            + builders.add_order(2, "B", 50, "AAPL", 301500)
+            + builders.order_replace(1, 2, 10, 301500)
+        )
+        self.assertEqual(bk.orders, {2: {"side": "B", "shares": 10,
+                                         "stock": "AAPL", "price": 301500}})
+        self.assertEqual(bk.levels[("AAPL", "B")], {301500: 10})
+        self.assertEqual(counters(bk), (0, 1, 0, 0))
+
+    def test_add_with_zero_shares_or_price_is_rejected(self):
+        for bad in (builders.add_order(1, "B", 0, "AAPL", 301500),
+                    builders.add_order(1, "B", 100, "AAPL", 0)):
+            with self.subTest(bad=bad):
+                bk = ShadowBook()
+                bk.apply(parse_message(bad, 0))
+                self.assertEqual(bk.orders, {})
+                self.assertEqual(bk.levels, {})
+                self.assertEqual(counters(bk), (0, 0, 0, 1))
+
+    def test_crossed_lists_symbols_with_bid_at_or_above_ask(self):
+        bk = ShadowBook()
+        bk.apply_stream(
+            builders.add_order(1, "B", 10, "AAPL", 301500)
+            + builders.add_order(2, "S", 10, "AAPL", 301500)  # locked
+            + builders.add_order(3, "B", 10, "TSLA", 250000)
+            + builders.add_order(4, "S", 10, "TSLA", 249900)  # crossed
+            + builders.add_order(5, "B", 10, "MSFT", 415250)
+            + builders.add_order(6, "S", 10, "MSFT", 415300)  # fine
+        )
+        self.assertEqual(bk.crossed(), ["AAPL", "TSLA"])
+
+    def test_strict_mode_raises_on_the_first_fault(self):
+        cases = [
+            (builders.order_delete(1), "unresolved"),
+            (builders.add_order(1, "B", 10, "AAPL", 301500) * 2, "duplicates"),
+            (builders.add_order(1, "B", 10, "AAPL", 301500)
+             + builders.order_executed(1, 20, 1), "clamped"),
+            (builders.add_order(1, "B", 0, "AAPL", 301500), "rejected"),
+        ]
+        for stream, kind in cases:
+            with self.subTest(kind=kind):
+                bk = ShadowBook(strict=True)
+                with self.assertRaisesRegex(BookError, kind):
+                    bk.apply_stream(stream)
+                # lenient default: the same stream is counted, not raised
+                lenient = ShadowBook()
+                lenient.apply_stream(stream)
+                self.assertEqual(getattr(lenient, kind), 1)
+
+    def test_apply_stream_reads_the_sample_file_layout(self):
         bk = ShadowBook()
         msgs = [builders.add_order(1, "B", 100, "AAPL", 301500),
                 builders.add_order(2, "S", 100, "AAPL", 301600),
                 builders.order_delete(1)]
-        padded = b"".join(b"\x00\x00" + m for m in msgs)
-        self.assertEqual(bk.apply_stream(padded, nul_pad=2), 3)
+        self.assertEqual(bk.apply_stream(binaryfile(msgs), binaryfile=True), 3)
         self.assertEqual(bk.bbo("AAPL"), (None, (301600, 100)))
 
     def test_random_order_flow_matches_a_naive_model(self):
-        # 500 random order flows (refs seen and unseen, over-fills included):
-        # orders, levels, unresolved count and BBO must match NaiveBook after
-        # every single message
+        # 500 random order flows, faults included (refs seen and unseen,
+        # over-fills, duplicate references, zero shares / price): orders,
+        # levels, all four counters, BBO and crossed() must match NaiveBook
+        # after every single message
         rng = random.Random(1234)
         for _ in range(500):
             bk, naive, live, next_ref = ShadowBook(), NaiveBook(), set(), 1
@@ -825,12 +978,14 @@ class TestShadowBook(unittest.TestCase):
                 roll = rng.random()
                 if not live or roll < 0.35:
                     add = builders.add_order if rng.random() < 0.7 else add_mpid
-                    buf = add(next_ref, rng.choice("BS"), rng.randrange(1, 5000),
-                              stock, rng.randrange(1, 10**6))
-                    next_ref += 1
+                    shares = rng.choice([0, rng.randrange(1, 5000)])
+                    price = rng.choice([0, rng.randrange(1, 10**6)])
+                    ref = (rng.choice(sorted(live))
+                           if live and rng.random() < 0.05 else next_ref)
+                    next_ref += ref == next_ref
+                    buf = add(ref, rng.choice("BS"), shares, stock, price)
                 else:
-                    ref = (rng.choice(sorted(live)) if rng.random() < 0.8
-                           else 10**9)
+                    ref = rng.choice(sorted(live)) if rng.random() < 0.8 else 10**9
                     if roll < 0.55:
                         buf = builders.order_executed(ref, rng.randrange(0, 6000), 1)
                     elif roll < 0.7:
@@ -839,8 +994,11 @@ class TestShadowBook(unittest.TestCase):
                         buf = builders.order_delete(ref)
                     else:
                         buf = builders.order_replace(
-                            ref, next_ref, rng.randrange(1, 5000),
-                            rng.randrange(1, 10**6))
+                            ref,
+                            next_ref,
+                            rng.choice([0, rng.randrange(1, 5000)]),
+                            rng.choice([0, rng.randrange(1, 10**6)]),
+                        )
                         next_ref += 1
                 msg = parse_message(buf, 0)
                 bk.apply(msg)
@@ -848,41 +1006,59 @@ class TestShadowBook(unittest.TestCase):
                 live = set(naive.orders)
                 self.assertEqual(bk.orders, naive.orders)
                 self.assertEqual(dense(bk.levels), naive.levels())
-                self.assertEqual(bk.unresolved, naive.unresolved)
+                self.assertEqual(counters(bk), counters(naive))
                 self.assertEqual(bk.bbo(stock), naive.bbo(stock))
+                self.assertEqual(bk.crossed(), naive.crossed())
                 assert_book_consistent(self, bk)
 
 
 class TestStatsCli(unittest.TestCase):
-    def run_stats(self, content: bytes) -> tuple:
+    def run_stats(self, content: bytes, *extra: str) -> tuple:
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, "sample.itch")
             with open(path, "wb") as f:
                 f.write(content)
             out = StringIO()
             with redirect_stdout(out):
-                code = stats_main(path)
+                code = stats_main([path, *extra])
         return code, out.getvalue()
 
     def test_clean_raw_file(self):
-        code, out = self.run_stats(builders.system_event("O")
-                                   + builders.add_order(1, "B", 1, "AAPL", 1))
+        code, out = self.run_stats(
+            builders.system_event("O") + builders.add_order(1, "B", 1, "AAPL", 1)
+        )
         self.assertEqual(code, 0)
         self.assertIn("framing: contiguous raw ITCH stream", out)
         self.assertIn("messages: 2", out)
         self.assertNotIn("time span", out)  # zero timestamps are not real times
+        self.assertNotIn("book:", out)
 
-    def test_padded_sample_file_layout(self):
+    def test_sample_file_layouts(self):
         msgs = [builders.stock_directory("AAPL", ts_ns=NS_10AM),
                 builders.add_order(1, "B", 1, "AAPL", 1, ts_ns=NS_10AM + 1)]
-        code, out = self.run_stats(b"".join(b"\x00\x00" + m for m in msgs))
+        for zero in (False, True):
+            with self.subTest(zero=zero):
+                code, out = self.run_stats(binaryfile(msgs, zero=zero))
+                self.assertEqual(code, 0)
+                self.assertIn("framing: BinaryFILE", out)
+                self.assertIn("messages: 2", out)
+                self.assertIn("time span: 10:00:00 .. 10:00:00", out)
+
+    def test_book_replay(self):
+        stream = (builders.add_order(1, "B", 100, "AAPL", 301500)
+                  + builders.add_order(2, "S", 100, "AAPL", 301600)
+                  + builders.order_executed(1, 150, 1)
+                  + builders.order_delete(1)
+                  + builders.add_order(3, "B", 0, "AAPL", 301500))
+        code, out = self.run_stats(stream, "--book")
         self.assertEqual(code, 0)
-        self.assertIn("framing: 2 NUL bytes before each message", out)
-        self.assertIn("messages: 2", out)
-        self.assertIn("time span: 10:00:00 .. 10:00:00", out)
+        self.assertIn("book: live orders 1   unresolved refs 1   duplicate refs 0   "
+                      "clamped 1   rejected 1   crossed 0", out)
 
     def test_corrupt_file_exits_nonzero(self):
-        code, out = self.run_stats(builders.system_event("O") + b"\x01" + b"\x00" * 30)
+        code, out = self.run_stats(
+            builders.system_event("O") + b"\x01" + b"\x00" * 30
+        )
         self.assertEqual(code, 1)
         self.assertIn("[STOP] unknown message type", out)
 
@@ -890,12 +1066,90 @@ class TestStatsCli(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             out = StringIO()
             with redirect_stdout(out):
-                code = stats_main(os.path.join(tmp, "nope.itch"))
+                code = stats_main([os.path.join(tmp, "nope.itch")])
             self.assertEqual(code, 2)
             self.assertIn("[ERROR]", out.getvalue())
         code, out = self.run_stats(b"")
         self.assertEqual(code, 0)
         self.assertIn("messages: 0", out)
+
+
+class TestTrace(unittest.TestCase):
+    def setUp(self):
+        self.stream = (builders.system_event("O")
+                       + builders.add_order(1, "B", 100, "AAPL", 301500,
+                                            ts_ns=NS_10AM)
+                       + builders.add_order(2, "S", 50, "AAPL", 301700)
+                       + builders.order_executed(1, 40, 1)
+                       + builders.order_delete(1))
+
+    def test_one_line_per_message_in_spec_order(self):
+        lines = list(iter_trace(self.stream))
+        self.assertEqual(lines, [
+            "0 S stock_locate=0 tracking=0 ts_ns=0 event=O",
+            f"12 A stock_locate=0 tracking=0 ts_ns={NS_10AM} order_ref=1 side=B "
+            "shares=100 stock=AAPL price=301500",
+            "48 A stock_locate=0 tracking=0 ts_ns=0 order_ref=2 side=S shares=50 "
+            "stock=AAPL price=301700",
+            "84 E stock_locate=0 tracking=0 ts_ns=0 order_ref=1 exec_shares=40 match=1",
+            "115 D stock_locate=0 tracking=0 ts_ns=0 order_ref=1",
+        ])
+        self.assertEqual(list(iter_trace(self.stream)), lines)  # deterministic
+
+    def test_framed_offsets_and_cli(self):
+        msgs = [self.stream[0:12], self.stream[12:48]]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "sample.itch")
+            with open(path, "wb") as f:
+                f.write(binaryfile(msgs))
+            out = StringIO()
+            with redirect_stdout(out):
+                self.assertEqual(trace_main([path]), 0)
+            lines = out.getvalue().splitlines()
+            self.assertTrue(lines[0].startswith("2 S "))
+            self.assertTrue(lines[1].startswith("16 A "))
+            self.assertEqual(len(lines), 2)
+            out = StringIO()
+            with redirect_stdout(out):
+                self.assertEqual(trace_main([path, "--book"]), 0)
+        lines = out.getvalue().splitlines()
+        self.assertEqual(lines[2], "#16 book AAPL bid=301500@100 ask=-")
+        self.assertEqual(len(lines), 3)
+
+    def test_book_lines_follow_book_messages_only(self):
+        lines = list(iter_trace(self.stream, book=True))
+        self.assertEqual(len(lines), 5 + 4)  # S does not touch the book
+        self.assertEqual(lines[2], "#12 book AAPL bid=301500@100 ask=-")
+        self.assertEqual(lines[4], "#48 book AAPL bid=301500@100 ask=301700@50")
+        self.assertEqual(lines[6], "#84 book AAPL bid=301500@60 ask=301700@50")
+        self.assertEqual(lines[8], "#115 book AAPL bid=- ask=301700@50")
+
+    def test_unknown_order_has_no_book_line(self):
+        lines = list(iter_trace(builders.order_delete(1), book=True))
+        self.assertEqual(lines, ["0 D stock_locate=0 tracking=0 ts_ns=0 order_ref=1"])
+
+    def test_cli_errors(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "bad.itch")
+            with open(path, "wb") as f:
+                f.write(builders.system_event("O") + b"\x01\x02\x03")
+            out = StringIO()
+            with redirect_stdout(out):
+                self.assertEqual(trace_main([path]), 1)
+            self.assertIn("[STOP]", out.getvalue())
+            out = StringIO()
+            with redirect_stdout(out):
+                self.assertEqual(trace_main([os.path.join(tmp, "nope")]), 2)
+            self.assertIn("[ERROR]", out.getvalue())
+        out, err = StringIO(), StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            with self.assertRaises(SystemExit):  # argparse usage error
+                trace_main([])
+        self.assertEqual(out.getvalue(), "")
+
+    def test_format_message_keeps_raw_integers(self):
+        self.assertEqual(format_message(parse_message(builders.broken_trade(7), 0)),
+                         "0 B stock_locate=0 tracking=0 ts_ns=0 match=7")
 
 
 class TestConventions(unittest.TestCase):
@@ -909,7 +1163,8 @@ class TestConventions(unittest.TestCase):
         self.assertEqual(spec.timestamp_display(NS_10AM), "10:00:00")
         self.assertEqual(spec.timestamp_display(NS_10AM + 1), "10:00:00")
         self.assertEqual(
-            spec.timestamp_display(86_399 * 10**9 + 999_999_999), "23:59:59")
+            spec.timestamp_display(86_399 * 10**9 + 999_999_999), "23:59:59"
+        )
         self.assertEqual(spec.timestamp_display(11_202_475_298_710), "03:06:42")
 
     def test_version_matches_pyproject(self):

@@ -6,10 +6,10 @@ dicts; every message carries its absolute byte offset so the FPGA parser
 
 Usage:
     from itch5.parser import iter_messages
-    for msg in iter_messages(buf):
+    for msg in iter_messages(buf):                 # raw, contiguous stream
         ...
-    # NASDAQ's public sample files store NUL padding in front of each message:
-    for msg in iter_messages(buf, nul_pad=detect_nul_pad(buf)):
+    # NASDAQ sample files are "BinaryFILE": a 2-byte length before each message
+    for msg in iter_binaryfile(buf):               # (auto-detect: is_binaryfile)
         ...
 """
 from . import spec
@@ -110,33 +110,50 @@ def parse_message(buf: bytes, off: int) -> dict:
     return msg
 
 
-def detect_nul_pad(buf: bytes) -> int:
-    """Number of NUL bytes stored in front of each message (0 = raw stream).
+def iter_messages(buf: bytes, start: int = 0):
+    """Yield messages from a raw, contiguous ITCH stream.
 
-    NASDAQ's public sample files (e.g. ex20101224.TEST_ITCH_50) carry two NUL
-    bytes before every message. A raw ITCH stream never starts with a NUL,
-    because every message type is a printable ASCII letter.
-    """
-    n = 0
-    while n < len(buf) and buf[n] == 0:
-        n += 1
-    return n if n < len(buf) and chr(buf[n]) in spec.LENGTHS else 0
-
-
-def iter_messages(buf: bytes, start: int = 0, nul_pad: int = 0):
-    """Yield messages until buffer end; raises ItchParserError on corruption.
-
-    nul_pad: NUL bytes to skip in front of every message (see detect_nul_pad);
-    the default 0 expects a raw, contiguous ITCH stream.
+    Raises ItchParserError on corruption (truncation, unknown type).
     """
     off = start
     n = len(buf)
     while off < n:
-        if nul_pad:
-            if buf[off:off + nul_pad] != b"\x00" * nul_pad:
-                raise ItchParserError(
-                    f"expected {nul_pad} NUL padding bytes at offset {off}")
-            off += nul_pad
         msg = parse_message(buf, off)
         yield msg
         off += msg["_len"]
+
+
+def is_binaryfile(buf: bytes) -> bool:
+    """True if `buf` is a NASDAQ sample file ("BinaryFILE"), not a raw stream.
+
+    Sample files such as 01302019.NASDAQ_ITCH50 store a 2-byte big-endian
+    message length in front of every message. Its high byte is always zero
+    (no ITCH message exceeds 255 bytes), whereas a raw stream starts with a
+    message type, a printable ASCII letter.
+    """
+    return len(buf) > 0 and buf[0] == 0
+
+
+def iter_binaryfile(buf: bytes, start: int = 0):
+    """Yield the messages of a BinaryFILE: [2-byte length][message] records.
+
+    The length must equal the spec length of the message that follows. Two
+    exceptions are accepted: the older test file ex20101224.TEST_ITCH_50
+    stores zeros instead of lengths, and a trailing zero length with nothing
+    after it marks the end of the session.
+    """
+    off = start
+    n = len(buf)
+    while off < n:
+        if off + 2 > n:
+            raise ItchParserError(f"truncated length prefix at offset {off}")
+        length = _u(buf, off, 2)
+        if length == 0 and off + 2 == n:
+            return  # end-of-session marker
+        msg = parse_message(buf, off + 2)
+        if length not in (0, msg["_len"]):
+            raise ItchParserError(
+                f"BinaryFILE length {length} at offset {off} disagrees with "
+                f"the {msg['type']!r} message length {msg['_len']}")
+        yield msg
+        off += 2 + msg["_len"]
