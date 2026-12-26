@@ -1,13 +1,15 @@
-# -*- coding: utf-8 -*-
 """ITCH 5.0 binary parser — the golden reference model.
 
 Zero dependencies (stdlib only). Parses a raw byte buffer into message
 dicts; every message carries its absolute byte offset so the FPGA parser
-(0.3.x) can be diffed against this model line by line.
+(0.2.x) can be diffed against this model line by line.
 
 Usage:
     from itch5.parser import iter_messages
     for msg in iter_messages(buf):
+        ...
+    # NASDAQ's public sample files store NUL padding in front of each message:
+    for msg in iter_messages(buf, nul_pad=detect_nul_pad(buf)):
         ...
 """
 from . import spec
@@ -86,18 +88,55 @@ def parse_message(buf: bytes, off: int) -> dict:
                    cross_type=chr(buf[b + 28]))
     elif mtype == "B":
         msg.update(match=_u(buf, b, 8))
+    elif mtype == "R":
+        # Stock Directory: maps the day's stock_locate code to its symbol
+        msg.update(stock=_s(buf, b, 8), market_category=chr(buf[b + 8]),
+                   financial_status=chr(buf[b + 9]),
+                   round_lot_size=_u(buf, b + 10, 4),
+                   round_lots_only=chr(buf[b + 14]),
+                   issue_classification=chr(buf[b + 15]),
+                   issue_sub_type=_s(buf, b + 16, 2),
+                   authenticity=chr(buf[b + 18]),
+                   short_sale_threshold=chr(buf[b + 19]),
+                   ipo_flag=chr(buf[b + 20]), luld_tier=chr(buf[b + 21]),
+                   etp_flag=chr(buf[b + 22]),
+                   etp_leverage_factor=_u(buf, b + 23, 4),
+                   inverse=chr(buf[b + 27]))
     elif mtype == "H":
-        msg.update(stock=_s(buf, b, 8), state=chr(buf[b + 8]),
+        # Stock Trading Action: byte 20 is reserved (space) and not decoded
+        msg.update(stock=_s(buf, b, 8), trading_state=chr(buf[b + 8]),
                    reason=_s(buf, b + 10, 4))
-    # administrative types: header only, body opaque
+    # other administrative types: header only, body opaque (length is known)
     return msg
 
 
-def iter_messages(buf: bytes, start: int = 0):
-    """Yield messages until buffer end; raises ItchParserError on corruption."""
+def detect_nul_pad(buf: bytes) -> int:
+    """Number of NUL bytes stored in front of each message (0 = raw stream).
+
+    NASDAQ's public sample files (e.g. ex20101224.TEST_ITCH_50) carry two NUL
+    bytes before every message. A raw ITCH stream never starts with a NUL,
+    because every message type is a printable ASCII letter.
+    """
+    n = 0
+    while n < len(buf) and buf[n] == 0:
+        n += 1
+    return n if n < len(buf) and chr(buf[n]) in spec.LENGTHS else 0
+
+
+def iter_messages(buf: bytes, start: int = 0, nul_pad: int = 0):
+    """Yield messages until buffer end; raises ItchParserError on corruption.
+
+    nul_pad: NUL bytes to skip in front of every message (see detect_nul_pad);
+    the default 0 expects a raw, contiguous ITCH stream.
+    """
     off = start
     n = len(buf)
     while off < n:
+        if nul_pad:
+            if buf[off:off + nul_pad] != b"\x00" * nul_pad:
+                raise ItchParserError(
+                    f"expected {nul_pad} NUL padding bytes at offset {off}")
+            off += nul_pad
         msg = parse_message(buf, off)
         yield msg
         off += msg["_len"]

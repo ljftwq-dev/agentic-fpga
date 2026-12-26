@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """ITCH 5.0 message builders — encode synthetic messages for tests.
 
 Each builder takes semantic fields and returns exact-length binary bytes.
@@ -81,6 +80,33 @@ def broken_trade(match: int, ts_ns: int = 0) -> bytes:
     return header("B", ts_ns) + struct.pack(">Q", match)
 
 
+def stock_trading_action(stock: str, trading_state: str = "T", reason: str = "",
+                         ts_ns: int = 0) -> bytes:
+    # byte after the trading state is reserved (space) in the spec
+    return (header("H", ts_ns) + pad_stock(stock)
+            + trading_state.encode("ascii") + b" "
+            + reason.ljust(4).encode("ascii"))
+
+
+def stock_directory(stock: str, market_category: str = "Q",
+                    financial_status: str = "N", round_lot_size: int = 100,
+                    round_lots_only: str = "N", issue_classification: str = "C",
+                    issue_sub_type: str = " ", authenticity: str = "P",
+                    short_sale_threshold: str = "N", ipo_flag: str = "N",
+                    luld_tier: str = "1", etp_flag: str = "N",
+                    etp_leverage_factor: int = 0, inverse: str = "N",
+                    ts_ns: int = 0) -> bytes:
+    return (header("R", ts_ns) + pad_stock(stock)
+            + (market_category + financial_status).encode("ascii")
+            + struct.pack(">I", round_lot_size)
+            + (round_lots_only + issue_classification).encode("ascii")
+            + issue_sub_type.ljust(2).encode("ascii")
+            + (authenticity + short_sale_threshold + ipo_flag + luld_tier
+               + etp_flag).encode("ascii")
+            + struct.pack(">I", etp_leverage_factor)
+            + inverse.encode("ascii"))
+
+
 # every builder must produce exactly the spec length
 assert len(system_event()) == spec.LENGTHS["S"]
 assert len(add_order(1, "B", 100, "AAPL", 301500)) == spec.LENGTHS["A"]
@@ -93,3 +119,5 @@ assert len(order_replace(1, 2, 10, 301500)) == spec.LENGTHS["U"]
 assert len(trade_non_cross(1, "B", 10, "AAPL", 301500, 1)) == spec.LENGTHS["P"]
 assert len(cross_trade(1000, "AAPL", 301500, 1)) == spec.LENGTHS["Q"]
 assert len(broken_trade(1)) == spec.LENGTHS["B"]
+assert len(stock_trading_action("AAPL")) == spec.LENGTHS["H"]
+assert len(stock_directory("AAPL")) == spec.LENGTHS["R"]
