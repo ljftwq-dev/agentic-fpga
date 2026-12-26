@@ -22,29 +22,49 @@ The niche is empty: the LLM-verification school (AutoChip, RTLFixer, ...) all ge
 
 - [x] WSL2 + Ubuntu 26.04 toolchain: Bambu 2024.10 + Verilator 5.032 + cocotb 2.1.0 + Yosys 0.52, all open-source, zero license
 - [x] Official example (CHStone/adpcm) full flow: **C → RTL (9,583 FFs) → Verilator co-simulation → PASS** (`testbench returned: 0`)
-- [x] Generated circuits inspected at gate level with Yosys (see below)
-- [x] 2026-10-28: **ITCH 5.0 golden reference model** (`itch5/`) — zero-dep parser + byte-exact builders + shadow order book + real-sample stats CLI; 12/12 tests, 700-case fuzz clean. Foundation for the 0.2.x feed-handler phase ([ROADMAP v0.3](docs/ROADMAP-v0.3.md))
+- [x] Generated circuits rendered with Yosys (see below — RTL-level schematics of the smoke kernel)
+- [x] 2026-10-28: **ITCH 5.0 golden reference model** (`itch5/`) — zero-dep parser for all 24 message types + byte-exact builders + shadow order book + sample-file stats CLI; 52 tests, seeded fuzz included. It parses NASDAQ's ITCH 5.0 test file `ex20101224.TEST_ITCH_50` end to end (12,012 messages). Foundation for the 0.2.x feed-handler phase ([ROADMAP v0.3](docs/ROADMAP-v0.3.md))
 
 ### What a generated circuit looks like
 
-`int kernel(int a, int b) { return a*b + 42; }` — synthesized by Bambu, flattened and rendered by Yosys:
+Yosys renders from the 0.0.1 bring-up of a smoke kernel (the committed one, `examples/kernel_smoke/kernel.c`, is `int kernel(int a, int b) { return a*b + 42; }`):
 
-| Top-level skeleton | Functional units (multiplier, registers, FSM) |
+| Top-level module: start/done handshake | Datapath expanded: multiplier blocks, registers, controller state |
 |---|---|
 | ![](docs/images/gate_synth_circuit.png) | ![](docs/images/kernel_rtl_view.png) |
 
-The adpcm circuit is 45k lines of Verilog / 3,266 gate-level cells for the tiny smoke kernel.
+These are RTL-level views, not gate-level netlists. The adpcm benchmark is a different scale: about 45,000 lines of Verilog and 9,583 flip-flops in the verified run ([examples/chstone_adpcm.md](examples/chstone_adpcm.md)).
 
 ### ITCH 5.0 golden reference model (ready now)
 
 Every hardware block gets a software twin it must match. `itch5/` is the twin for the upcoming FPGA feed handler & order book:
 
+- `spec` — the 24 message lengths of the ITCH 5.0 spec, price and timestamp conventions (prices stay scaled integers, timestamps are nanoseconds since midnight)
+- `parser` — decodes the 13 types the feed handler and book need (S R H A F E C X D U P Q B) and steps over the other 11 by length; every message carries its absolute byte offset
+- `builders` — the byte-exact inverse of the parser, used by the tests to pin the layout from both sides
+- `book` — shadow order book built from A/F/E/C/X/D/U
+- `stats` — CLI histogram for sample files (memory-mapped: the file is not read into RAM)
+
 ```bash
-python tests/test_itch5.py              # 12 tests, zero dependencies
-python -m itch5.stats <sample.itch>     # message histogram of a real NASDAQ sample file
+python tests/test_itch5.py              # 52 tests, zero dependencies
+python -m itch5.stats <sample.itch>     # message histogram of a NASDAQ sample file
 ```
 
+What the tests pin down: parser and builders against an executable copy of the spec's field tables; truncation and unknown-type handling for every message type; seeded fuzz (1,000 builder round-trip streams, 500 random order flows checked message by message against an independent naive book); the sample-file layout below.
+
+Validated on NASDAQ's ITCH 5.0 test file `ex20101224.TEST_ITCH_50` (shipped with the [RITCH](https://github.com/DavZim/RITCH) R package): 12,012 messages parse end to end and the per-type counts match the ones RITCH documents for that file. Two things synthetic tests alone did not show: the file stores **two NUL bytes in front of every message** (`detect_nul_pad` handles it; a raw contiguous stream remains the default), and 117 of its book messages name orders that are never added in the file (`ShadowBook.unresolved` reports this instead of hiding it). A full production-day sample has not been run yet.
+
 Messages are parsed with absolute byte offsets, so the FPGA parser can be diffed against this model message by message — the same cross-check discipline as econometrics (R↔Python), applied software↔hardware.
+
+### Development
+
+```bash
+python tests/test_itch5.py                  # or: python -m unittest discover -s tests -v
+ruff check .                                # ruff + mypy, config in pyproject.toml
+mypy
+```
+
+CI runs the test suite on Python 3.10 and 3.12 with no dependencies ([.github/workflows/ci.yml](.github/workflows/ci.yml)). Changes are recorded in [CHANGELOG.md](CHANGELOG.md).
 
 ### Quick start (0.0.1 environment, ~30 min)
 
@@ -118,19 +138,39 @@ LLM 直接写 Verilog 的失败主因是"缺 RTL 专业知识"（GPT-4 级模型
 
 - ✅ WSL2 + Ubuntu 26.04 全开源工具链：Bambu 2024.10 + Verilator 5.032 + cocotb 2.1.0 + Yosys 0.52，零 license 费用
 - ✅ 官方示例 CHStone/adpcm 全流程：**C → RTL（9583 个触发器）→ Verilator 协同仿真 → PASS**（`Testbench returned: 0`）
-- ✅ 用 Yosys 对生成电路做了门级透视（见上方电路图）
-- ✅ 2026-10-28：**ITCH 5.0 黄金参考模型**（`itch5/`）——零依赖解析器 + 字节级精确构造器 + 影子订单簿 + 真实样本统计 CLI；12/12 测试通过，700 例 fuzz 全干净。0.2.x 行情解析阶段的基石（见 [ROADMAP v0.3](docs/ROADMAP-v0.3.md)）
+- ✅ 用 Yosys 查看了生成的电路（上方电路图是 smoke kernel 的 RTL 级原理图）
+- ✅ 2026-10-28：**ITCH 5.0 黄金参考模型**（`itch5/`）——覆盖规范全部 24 种消息的零依赖解析器 + 字节级精确构造器 + 影子订单簿 + 样本文件统计 CLI；52 个测试全部通过（含固定种子的 fuzz）；NASDAQ 的 ITCH 5.0 测试文件 `ex20101224.TEST_ITCH_50` 可从头到尾解析（12,012 条消息）。0.2.x 行情解析阶段的基石（见 [ROADMAP v0.3](docs/ROADMAP-v0.3.md)）
 
 ### ITCH 5.0 黄金参考模型（已就绪）
 
 每个硬件模块都必须有一个与之对拍的软件孪生——`itch5/` 就是未来 FPGA 行情解析器与订单簿内核的孪生：
 
+- `spec` —— ITCH 5.0 规范的 24 种消息长度，以及价格与时间戳约定（价格始终保持放大的整数，时间戳是自午夜起的纳秒数）
+- `parser` —— 解码行情处理与订单簿需要的 13 种消息（S R H A F E C X D U P Q B），其余 11 种按长度跳过；每条消息都带绝对字节偏移
+- `builders` —— 解析器的字节级逆运算，测试用它从两头钉死字段布局
+- `book` —— 由 A/F/E/C/X/D/U 构建的影子订单簿
+- `stats` —— 样本文件的直方图 CLI（内存映射，不把整个文件读进内存）
+
 ```bash
-python tests/test_itch5.py              # 12 个测试，零依赖
-python -m itch5.stats <sample.itch>     # 真实 NASDAQ 样本文件的消息直方图
+python tests/test_itch5.py              # 52 个测试，零依赖
+python -m itch5.stats <sample.itch>     # NASDAQ 样本文件的消息直方图
 ```
 
+测试钉住了什么：解析器与构造器都对照规范字段表的一份"可执行副本"；每种消息的截断与未知类型处理；固定种子的 fuzz（1,000 条构造器往返消息流，500 条随机订单流逐消息对照一个独立的朴素实现）；以及下面说的样本文件布局。
+
+已用 NASDAQ 的 ITCH 5.0 测试文件 `ex20101224.TEST_ITCH_50`（随 [RITCH](https://github.com/DavZim/RITCH) 这个 R 包一起发布）验证：12,012 条消息从头到尾解析通过，各类型的条数与 RITCH 文档里登记的一致。有两件事光靠合成测试发现不了：这个文件**每条消息前面有两个 NUL 字节**（`detect_nul_pad` 负责识别；默认仍按连续的原始流解析）；文件里有 117 条订单簿消息指向从未添加过的订单（`ShadowBook.unresolved` 会把这种情况报出来，而不是藏起来）。完整的生产日样本还没有跑过。
+
 所有消息带绝对字节偏移解析，FPGA 解析器可以逐消息与本模型 diff——把计量经济学里 R↔Python 对拍的纪律，搬到软件↔硬件。
+
+### 开发
+
+```bash
+python tests/test_itch5.py                  # 或者：python -m unittest discover -s tests -v
+ruff check .                                # ruff 与 mypy，配置在 pyproject.toml
+mypy
+```
+
+CI 在 Python 3.10 和 3.12 上零依赖地跑测试（[.github/workflows/ci.yml](.github/workflows/ci.yml)）。改动记录在 [CHANGELOG.md](CHANGELOG.md)。
 
 ### 快速开始
 
