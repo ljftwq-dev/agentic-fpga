@@ -36,9 +36,10 @@ target-version = "py310"
 select = ["E", "F", "W", "I", "B", "UP"]
 
 [tool.ruff.lint.per-file-ignores]
-# the test suite puts the repo root on sys.path before importing itch5
+# these two put the repo root on sys.path before importing itch5
 "tests/*" = ["E402"]
+"scripts/*" = ["E402"]
 
 [tool.mypy]
 python_version = "3.10"
-files = ["itch5"]
+files = ["itch5", "scripts"]
