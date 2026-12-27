@@ -35,7 +35,7 @@ revenue-model → surprise signal  ──►  ITCH feed → FPGA book → trigge
 
 1. [ ] 0.1.0 as planned: EMA+RSI agentic loop (semester goal, unaffected by this redirect)
 2. [x] 2026-12-26: validated against real files with `python -m itch5.stats <file> --book`. NASDAQ's test file `ex20101224.TEST_ITCH_50` parses end to end (12,012 messages); doing it surfaced and fixed the missing `R`/`I`/`N`/`O` message types and the BinaryFILE layout of the sample files (see CHANGELOG). The head of the production sample `01302019.NASDAQ_ITCH50` (721,022 messages) replays through the shadow book with every fault counter at 0. Still open: a full trading day
-3. [ ] Bambu C kernel: parse the core ITCH message set (S/A/E/C/X/D/U) in HLS-friendly C, co-simulated against `itch5` as the golden model — the same cross-check discipline as our econometrics pipeline (R↔Python), now software↔hardware
+3. [ ] Bambu C kernel: parse the core ITCH message set (S/A/E/C/X/D/U) in HLS-friendly C, co-simulated against `itch5` as the golden model — the same cross-check discipline as our econometrics pipeline (R↔Python), now software↔hardware (`python -m itch5.trace` prints the reference lines to diff against)
 4. [ ] Fixed-point order book levels in C → RTL, diffed against `itch5.book.ShadowBook`
 5. [ ] Host bridge prototype: shared-memory/UDP link into the live paper executor, measure end-to-end latency vs. pure-Python path
 6. [ ] Easter egg (unchanged): TinyTapeout car-pool tapeout rides the same C→Bambu→OpenROAD path
