@@ -12,7 +12,7 @@
 
 ### Why
 
-LLM-generated RTL fails mainly because models lack RTL-specific knowledge (documented pass rates ~72% for GPT-4-class models). This project sidesteps that failure source entirely: **the LLM writes plain C, and open-source high-level synthesis ([Bambu](https://panda.dei.polimi.it)) compiles it into RTL**, which is then verified by simulation against a NumPy reference model.
+LLM-generated RTL fails mainly because models lack RTL-specific knowledge: on VerilogEval the original GPT-4 passed 43.5% of the human-written problems at pass@1 (60.0% on the machine-translated set), and a year later GPT-4 Turbo / GPT-4o reached about 59–63% on the specification-to-RTL task ([Liu et al. 2023](https://arxiv.org/abs/2309.07544), [Pinckney et al. 2024](https://arxiv.org/abs/2408.11053)). This project sidesteps that failure source entirely: **the LLM writes plain C, and open-source high-level synthesis ([Bambu](https://panda.dei.polimi.it)) compiles it into RTL**, which is then verified by simulation against a NumPy reference model.
 
 The niche is empty: the LLM-verification school (AutoChip, RTLFixer, ...) all generate Verilog directly; the HLS school uses hand-written C with no agent in the loop. Nobody connects agentic iteration with HLS — for trading workloads, where every strategy / exchange protocol / latency budget is a *custom* design requirement, and manual RTL engineering is the bottleneck.
 
@@ -23,7 +23,7 @@ The niche is empty: the LLM-verification school (AutoChip, RTLFixer, ...) all ge
 - [x] WSL2 + Ubuntu 26.04 toolchain: Bambu 2024.10 + Verilator 5.032 + cocotb 2.1.0 + Yosys 0.52, all open-source, zero license
 - [x] Official example (CHStone/adpcm) full flow: **C → RTL (9,583 FFs) → Verilator co-simulation → PASS** (`testbench returned: 0`)
 - [x] Generated circuits rendered with Yosys (see below — RTL-level schematics of the smoke kernel)
-- [x] 2026-10-28: **ITCH 5.0 golden reference model** (`itch5/`) — zero-dep parser for all 24 message types + byte-exact builders + shadow order book + sample-file stats and trace CLIs; 67 tests, seeded fuzz included. The head of NASDAQ's production sample `01302019.NASDAQ_ITCH50` (721,022 messages) replays through the shadow book with every fault counter at 0. Foundation for the 0.2.x feed-handler phase ([ROADMAP v0.3](docs/ROADMAP-v0.3.md))
+- [x] 2026-10-28: **ITCH 5.0 golden reference model** (`itch5/`) — zero-dep parser for all 24 message types + byte-exact builders + shadow order book + trade tape + sample-file stats and trace CLIs; 82 tests, seeded fuzz included. The head of NASDAQ's production sample `01302019.NASDAQ_ITCH50` (721,022 messages) replays with every book fault counter at 0. Foundation for the 0.2.x feed-handler phase ([ROADMAP v0.3](docs/ROADMAP-v0.3.md))
 
 ### What a generated circuit looks like
 
@@ -43,25 +43,34 @@ Every hardware block gets a software twin it must match. `itch5/` is the twin fo
 - `parser` — decodes the 13 types the feed handler and book need (S R H A F E C X D U P Q B) and steps over the other 11 by length; every message carries its absolute byte offset. Reads a raw stream (`iter_messages`) and NASDAQ sample files, which are BinaryFILE: a 2-byte length in front of every message (`iter_binaryfile`)
 - `builders` — the byte-exact inverse of the parser, used by the tests to pin the layout from both sides
 - `book` — shadow order book built from A/F/E/C/X/D/U. Its fault rules are explicit — messages naming an unknown order are ignored, an Add onto a live reference replaces it, over-sized executes clamp, zero-share or zero-price orders are rejected — and each is counted (`unresolved`, `duplicates`, `clamped`, `rejected`); all four must stay 0 on a clean feed, and `strict=True` raises instead of counting
-- `stats` — CLI histogram (memory-mapped: the file is not read into RAM); `--book` replays the order flow and prints the counters and the number of crossed books
+- `tape` — printed volume and turnover per symbol by the feed's own rules: `P` and `Q` are prints, `E` prints at the resting order's price, `C` only when it is printable (a non-printable one is already inside the later `Q` bulk print), `B` takes a print back out
+- `stream` — the same decoder over an iterable of byte chunks, so sockets, pipes and `.gz` files work without a whole buffer
+- `stats` — CLI histogram (plain files are memory-mapped, `.gz` files decompressed while parsing); `--book` replays the order flow and prints the book's fault counters, the crossed books and the trade tape
 - `trace` — one canonical line per message, `<offset> <TYPE> key=value ...`, the file you diff the FPGA parser's output against
 
 ```bash
-python tests/test_itch5.py                      # 67 tests, zero dependencies
-python -m itch5.stats <sample.itch> --book      # histogram + order-book replay check
+python tests/test_itch5.py                      # 82 tests, zero dependencies
+python -m itch5.stats <sample.itch> --book      # histogram + order-book and trade-tape replay
 python -m itch5.trace <sample.itch> --book > golden.txt
 ```
 
-What the tests pin down: parser and builders against an executable copy of the spec's field tables; truncation, unknown-type and length-prefix errors for every message type; seeded fuzz (1,000 builder round-trip streams parsed raw and with both length-prefix layouts, 300 random blobs through both readers, 500 random order flows with deliberate faults, compared message by message with an independent naive book).
+What the tests pin down: parser and builders against an executable copy of the spec's field tables; truncation, unknown-type and length-prefix errors for every message type; the chunked decoder against the buffer readers for every two-way split, byte by byte and under 300 random chunkings; the trade-tape rules message by message; seeded fuzz (1,000 builder round-trip streams parsed raw and with both length-prefix layouts, 300 random blobs through both readers, 500 random order flows with deliberate faults, compared message by message with an independent naive book).
 
 Runs of `stats --book` on real files:
 
-| file | messages | live orders | unresolved | duplicates | clamped | rejected | crossed |
-|---|---|---|---|---|---|---|---|
-| head of `01302019.NASDAQ_ITCH50` (first 20.8 MB, 03:03–04:19 ET) | 721,022 | 6,657 | 0 | 0 | 0 | 0 | 0 |
-| `ex20101224.TEST_ITCH_50` (NASDAQ's test file, synthetic data) | 12,012 | 3,204 | 117 | 0 | 0 | 0 | 3 |
+| file | messages | live orders | unresolved | duplicates | clamped | rejected | crossed | prints | volume |
+|---|---|---|---|---|---|---|---|---|---|
+| head of `01302019.NASDAQ_ITCH50` (first 20.8 MB, 03:03–04:19 ET) | 721,022 | 6,657 | 0 | 0 | 0 | 0 | 0 | 565 | 169,676 |
+| `ex20101224.TEST_ITCH_50` (NASDAQ's test file, synthetic data) | 12,012 | 3,204 | 117 | 0 | 0 | 0 | 3 | 5,180 | 733,930 |
 
-Every counter is 0 on the production feed. In the test file 117 messages name orders it never adds and all three of its symbols end up crossed; the counters report both instead of hiding them. Only the first 20.8 MB of the production file were replayed; a full day has not been.
+Every book counter is 0 on the production feed. In the test file 117 messages name orders it never adds and all three of its symbols end up crossed; the counters report both instead of hiding them. Only the first 20.8 MB of the production file were replayed; a full day has not been.
+
+The head takes one command to rebuild: only the first 8 MB of the day's 4.76 GB gzip file are fetched, then cut at the last complete record.
+
+```bash
+python scripts/fetch_sample_head.py head.itch
+# head.itch: 721,022 messages, 20,845,065 bytes, sha256 d7879afe7ea9eef2...
+```
 
 Messages are parsed with absolute byte offsets, so the FPGA parser can be diffed against this model message by message — the same cross-check discipline as econometrics (R↔Python), applied software↔hardware.
 
@@ -73,7 +82,7 @@ ruff check .                                # ruff + mypy, config in pyproject.t
 mypy
 ```
 
-CI runs the test suite on Python 3.10 and 3.12 with no dependencies ([.github/workflows/ci.yml](.github/workflows/ci.yml)). Changes are recorded in [CHANGELOG.md](CHANGELOG.md).
+CI ([.github/workflows/ci.yml](.github/workflows/ci.yml)) runs the test suite on Python 3.10 and 3.12 with no dependencies, and `ruff` + `mypy` at pinned versions. Changes are recorded in [CHANGELOG.md](CHANGELOG.md).
 
 ### Quick start (0.0.1 environment, ~30 min)
 
@@ -137,7 +146,7 @@ Plus three Ubuntu 24.04+/GCC-15 era issues for the simulation flow: GCC platform
 
 ### 为什么做这个
 
-LLM 直接写 Verilog 的失败主因是"缺 RTL 专业知识"（GPT-4 级模型通过率仅约 72%，学术实证）。本项目绕开这个失败源：**让 LLM 写普通 C，开源高层综合器 Bambu 负责把 C 编译成电路**，再用仿真对拍验证。
+LLM 直接写 Verilog 的失败主因是"缺 RTL 专业知识"：在 VerilogEval 上，原版 GPT-4 的 pass@1 只有 43.5%（机器改写的那一组是 60.0%），一年后的 GPT-4 Turbo / GPT-4o 在"规范→RTL"任务上也只到约 59–63%（[Liu 等 2023](https://arxiv.org/abs/2309.07544)、[Pinckney 等 2024](https://arxiv.org/abs/2408.11053)）。本项目绕开这个失败源：**让 LLM 写普通 C，开源高层综合器 Bambu 负责把 C 编译成电路**，再用仿真对拍验证。
 
 目前"LLM+验证闭环"派（AutoChip、RTLFixer 等）全部直接生成 Verilog，"HLS 应用"派全是人工写 C 没有智能体参与——两者交集为空白。而交易场景里每个策略、每个交易所协议、每个延迟预算都是**个性化设计需求**，人工 RTL 工程是瓶颈：
 
@@ -148,7 +157,7 @@ LLM 直接写 Verilog 的失败主因是"缺 RTL 专业知识"（GPT-4 级模型
 - ✅ WSL2 + Ubuntu 26.04 全开源工具链：Bambu 2024.10 + Verilator 5.032 + cocotb 2.1.0 + Yosys 0.52，零 license 费用
 - ✅ 官方示例 CHStone/adpcm 全流程：**C → RTL（9583 个触发器）→ Verilator 协同仿真 → PASS**（`Testbench returned: 0`）
 - ✅ 用 Yosys 查看了生成的电路（上方电路图是 smoke kernel 的 RTL 级原理图）
-- ✅ 2026-10-28：**ITCH 5.0 黄金参考模型**（`itch5/`）——覆盖规范全部 24 种消息的零依赖解析器 + 字节级精确构造器 + 影子订单簿 + 样本文件统计与 trace 两个命令行工具；67 个测试全部通过（含固定种子的 fuzz）；NASDAQ 生产样本 `01302019.NASDAQ_ITCH50` 的开头（721,022 条消息）回放进影子订单簿，所有容错计数器都是 0。0.2.x 行情解析阶段的基石（见 [ROADMAP v0.3](docs/ROADMAP-v0.3.md)）
+- ✅ 2026-10-28：**ITCH 5.0 黄金参考模型**（`itch5/`）——覆盖规范全部 24 种消息的零依赖解析器 + 字节级精确构造器 + 影子订单簿 + 成交统计 + 样本文件统计与 trace 两个命令行工具；82 个测试全部通过（含固定种子的 fuzz）；NASDAQ 生产样本 `01302019.NASDAQ_ITCH50` 的开头（721,022 条消息）回放后订单簿的容错计数器全为 0。0.2.x 行情解析阶段的基石（见 [ROADMAP v0.3](docs/ROADMAP-v0.3.md)）
 
 ### ITCH 5.0 黄金参考模型（已就绪）
 
@@ -158,25 +167,34 @@ LLM 直接写 Verilog 的失败主因是"缺 RTL 专业知识"（GPT-4 级模型
 - `parser` —— 解码行情处理与订单簿需要的 13 种消息（S R H A F E C X D U P Q B），其余 11 种按长度跳过；每条消息都带绝对字节偏移。既能读原始流（`iter_messages`），也能读 NASDAQ 样本文件——它是 BinaryFILE 格式：每条消息前面有一个 2 字节长度（`iter_binaryfile`）
 - `builders` —— 解析器的字节级逆运算，测试用它从两头钉死字段布局
 - `book` —— 由 A/F/E/C/X/D/U 构建的影子订单簿。容错规则是写明的——指向未知订单的消息忽略、对活着的单号再发 Add 会替换、超过剩余数量的成交按剩余数量算、零股数或零价格的订单不进簿——每一类都有计数（`unresolved`、`duplicates`、`clamped`、`rejected`），干净的行情流上四个都必须是 0；`strict=True` 时改为直接抛异常
-- `stats` —— 样本文件的直方图 CLI（内存映射，不把整个文件读进内存）；`--book` 把订单流回放一遍，打印各计数器和交叉（bid ≥ ask）的股票数
+- `tape` —— 按行情流自己的规则统计每只股票的成交量和成交额：`P` 和 `Q` 算成交，`E` 按挂单的显示价算，`C` 只在 printable 时算（不可打印的那笔已经含在之后的 `Q` 批量成交里），`B` 把一笔成交撤回
+- `stream` —— 同一个解码器，输入换成一块块的字节，socket、管道、`.gz` 文件都不需要先凑齐整块缓冲
+- `stats` —— 样本文件的直方图 CLI（普通文件走内存映射，`.gz` 边解压边解析）；`--book` 把订单流回放一遍，打印订单簿的容错计数器、交叉的股票数和成交统计
 - `trace` —— 每条消息一行规范文本（`<offset> <TYPE> key=value ...`），拿去和 FPGA 解析器的输出做 diff
 
 ```bash
-python tests/test_itch5.py                      # 67 个测试，零依赖
-python -m itch5.stats <sample.itch> --book      # 直方图 + 订单簿回放检查
+python tests/test_itch5.py                      # 82 个测试，零依赖
+python -m itch5.stats <sample.itch> --book      # 直方图 + 订单簿与成交统计回放
 python -m itch5.trace <sample.itch> --book > golden.txt
 ```
 
-测试钉住了什么：解析器与构造器都对照规范字段表的一份"可执行副本"；每种消息的截断、未知类型和长度前缀错误；固定种子的 fuzz（1,000 条构造器往返消息流按原始流、带真实长度前缀、带零前缀三种方式各解析一遍，300 段随机字节过两种读取器，500 条故意带故障的随机订单流逐消息对照一个独立的朴素实现）。
+测试钉住了什么：解析器与构造器都对照规范字段表的一份"可执行副本"；每种消息的截断、未知类型和长度前缀错误；分块解码器对照整块读取器，覆盖每一种二分切法、逐字节喂入和 300 次随机分块；成交统计的每条规则；固定种子的 fuzz（1,000 条构造器往返消息流按原始流、带真实长度前缀、带零前缀三种方式各解析一遍，300 段随机字节过两种读取器，500 条故意带故障的随机订单流逐消息对照一个独立的朴素实现）。
 
 用 `stats --book` 在真实文件上跑出来的结果：
 
-| 文件 | 消息数 | 存活订单 | unresolved | duplicates | clamped | rejected | crossed |
-|---|---|---|---|---|---|---|---|
-| `01302019.NASDAQ_ITCH50` 的开头（前 20.8 MB，美东 03:03–04:19） | 721,022 | 6,657 | 0 | 0 | 0 | 0 | 0 |
-| `ex20101224.TEST_ITCH_50`（NASDAQ 的测试文件，合成数据） | 12,012 | 3,204 | 117 | 0 | 0 | 0 | 3 |
+| 文件 | 消息数 | 存活订单 | unresolved | duplicates | clamped | rejected | crossed | 成交笔数 | 成交量 |
+|---|---|---|---|---|---|---|---|---|---|
+| `01302019.NASDAQ_ITCH50` 的开头（前 20.8 MB，美东 03:03–04:19） | 721,022 | 6,657 | 0 | 0 | 0 | 0 | 0 | 565 | 169,676 |
+| `ex20101224.TEST_ITCH_50`（NASDAQ 的测试文件，合成数据） | 12,012 | 3,204 | 117 | 0 | 0 | 0 | 3 | 5,180 | 733,930 |
 
-生产行情流上每个计数器都是 0。测试文件里有 117 条消息指向它从未添加过的订单，三只股票到最后都处于交叉状态；计数器把这两件事都报了出来，而不是藏起来。生产文件只回放了开头 20.8 MB，完整的一天还没有跑。
+生产行情流上订单簿的每个计数器都是 0。测试文件里有 117 条消息指向它从未添加过的订单，三只股票到最后都处于交叉状态；计数器把这两件事都报了出来，而不是藏起来。生产文件只回放了开头 20.8 MB，完整的一天还没有跑。
+
+这段开头一条命令就能重建：只下载当天 4.76 GB gzip 文件的前 8 MB，再在最后一条完整记录处截断。
+
+```bash
+python scripts/fetch_sample_head.py head.itch
+# head.itch: 721,022 messages, 20,845,065 bytes, sha256 d7879afe7ea9eef2...
+```
 
 所有消息带绝对字节偏移解析，FPGA 解析器可以逐消息与本模型 diff——把计量经济学里 R↔Python 对拍的纪律，搬到软件↔硬件。
 
@@ -188,7 +206,7 @@ ruff check .                                # ruff 与 mypy，配置在 pyprojec
 mypy
 ```
 
-CI 在 Python 3.10 和 3.12 上零依赖地跑测试（[.github/workflows/ci.yml](.github/workflows/ci.yml)）。改动记录在 [CHANGELOG.md](CHANGELOG.md)。
+CI （[.github/workflows/ci.yml](.github/workflows/ci.yml)）在 Python 3.10 和 3.12 上零依赖地跑测试，并用固定版本的 `ruff` + `mypy` 做静态检查。改动记录在 [CHANGELOG.md](CHANGELOG.md)。
 
 ### 快速开始
 
