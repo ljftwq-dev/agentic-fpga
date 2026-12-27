@@ -1,6 +1,6 @@
 """Canonical text trace of an ITCH stream — the file you diff the FPGA against.
 
-Usage:  python -m itch5.trace <path/to/sample.itch> [--book]
+Usage:  python -m itch5.trace <path/to/sample.itch[.gz]> [--book]
 
 One line per message, `<offset> <TYPE> key=value ...`, fields in spec order,
 prices and timestamps as the raw integers the wire carries. The HLS / RTL
@@ -13,10 +13,11 @@ carrying the BBO of the affected symbol right after the message is applied.
 """
 import argparse
 import sys
+from collections.abc import Iterable, Iterator
 
 from .book import BOOK_TYPES, ShadowBook
-from .parser import ItchParserError, is_binaryfile, iter_binaryfile, iter_messages
-from .stats import open_mapped
+from .parser import ItchParserError
+from .stats import open_messages
 
 _HIDDEN = ("type", "_off", "_len")
 
@@ -47,11 +48,10 @@ def _stock_of(book: ShadowBook, msg: dict):
     return order["stock"] if order else None
 
 
-def iter_trace(buf: bytes, binaryfile: bool = False, book: bool = False):
-    """Yield trace lines for every message in `buf` (see the module docstring)."""
-    source = iter_binaryfile(buf) if binaryfile else iter_messages(buf)
+def iter_trace(messages: Iterable[dict], book: bool = False) -> Iterator[str]:
+    """Yield trace lines for the messages of `messages` (see the module docstring)."""
     shadow = ShadowBook()
-    for msg in source:
+    for msg in messages:
         yield format_message(msg)
         if book and msg["type"] in BOOK_TYPES:
             stock = _stock_of(shadow, msg)
@@ -63,21 +63,21 @@ def iter_trace(buf: bytes, binaryfile: bool = False, book: bool = False):
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Print one canonical line per ITCH message.")
-    parser.add_argument("path", help="sample file (.itch)")
+    parser.add_argument("path", help="sample file (.itch or .itch.gz)")
     parser.add_argument("--book", action="store_true",
                         help="also print the BBO after every book message")
     args = parser.parse_args(argv)
     out = sys.stdout
     try:
-        with open_mapped(args.path) as buf:
-            for line in iter_trace(buf, is_binaryfile(buf), book=args.book):
+        with open_messages(args.path) as (source, _binaryfile, _detail):
+            for line in iter_trace(source, book=args.book):
                 out.write(line + "\n")
         out.flush()
     except ItchParserError as e:
         print(f"[STOP] {e}")
         return 1
-    except OSError as e:
-        print(f"[ERROR] cannot open {args.path}: {e}")
+    except (OSError, EOFError) as e:
+        print(f"[ERROR] cannot read {args.path}: {e}")
         return 2
     return 0
 
