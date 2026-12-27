@@ -16,3 +16,6 @@ build/
 *.AppImage
 squashfs-root/
 results.txt
+# downloaded market-data samples are never committed
+*.itch
+*.itch.gz

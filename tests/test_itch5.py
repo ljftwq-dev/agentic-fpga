@@ -7,6 +7,8 @@ LAYOUTS below is an executable copy of the official field tables (NASDAQ
 TotalView-ITCH 5.0, sections 1.1-1.8): parser and builders are both checked
 against it, and every message length is re-derived from the field offsets.
 """
+import gzip
+import importlib.util
 import os
 import random
 import re
@@ -29,9 +31,12 @@ from itch5.parser import (
     parse_message,
 )
 from itch5.stats import main as stats_main
+from itch5.stream import iter_chunks, iter_file_chunks
+from itch5.tape import MarketReplay, TradeTape
 from itch5.trace import format_message, iter_trace
 from itch5.trace import main as trace_main
 
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 NS_10AM = 10 * 3600 * 10**9
 
 # ---------------------------------------------------------------------------
@@ -1054,6 +1059,43 @@ class TestStatsCli(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("book: live orders 1   unresolved refs 1   duplicate refs 0   "
                       "clamped 1   rejected 1   crossed 0", out)
+        # the over-sized execute is the only print: 150 shares at the resting price
+        self.assertIn("trades: prints 1   volume 150   broken 0   "
+                      "unmatched broken 0   unpriced 0", out)
+
+    def test_gzip_input_is_read_as_a_stream(self):
+        stream = binaryfile([builders.system_event("O"),
+                             builders.add_order(1, "B", 1, "AAPL", 1, ts_ns=NS_10AM)])
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "sample.itch.gz")
+            with gzip.open(path, "wb") as f:
+                f.write(stream)
+            out = StringIO()
+            with redirect_stdout(out):
+                code = stats_main([path, "--book"])
+        self.assertEqual(code, 0)
+        self.assertIn("gzip, decompressed while parsing", out.getvalue())
+        self.assertIn("framing: BinaryFILE", out.getvalue())
+        self.assertIn("messages: 2", out.getvalue())
+        self.assertIn("book: live orders 1   unresolved refs 0", out.getvalue())
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "raw.itch.gz")
+            with gzip.open(path, "wb") as f:
+                f.write(b"".join([builders.system_event("O")]))
+            out = StringIO()
+            with redirect_stdout(out):
+                self.assertEqual(stats_main([path]), 0)
+            self.assertIn("framing: contiguous raw ITCH stream", out.getvalue())
+
+    def test_unreadable_gzip_exits_2(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "bad.itch.gz")
+            with open(path, "wb") as f:
+                f.write(b"\x1f\x8b\x08\x00not really gzip")
+            out = StringIO()
+            with redirect_stdout(out):
+                self.assertEqual(stats_main([path]), 2)
+            self.assertIn("[ERROR]", out.getvalue())
 
     def test_corrupt_file_exits_nonzero(self):
         code, out = self.run_stats(
@@ -1084,7 +1126,7 @@ class TestTrace(unittest.TestCase):
                        + builders.order_delete(1))
 
     def test_one_line_per_message_in_spec_order(self):
-        lines = list(iter_trace(self.stream))
+        lines = list(iter_trace(iter_messages(self.stream)))
         self.assertEqual(lines, [
             "0 S stock_locate=0 tracking=0 ts_ns=0 event=O",
             f"12 A stock_locate=0 tracking=0 ts_ns={NS_10AM} order_ref=1 side=B "
@@ -1094,7 +1136,8 @@ class TestTrace(unittest.TestCase):
             "84 E stock_locate=0 tracking=0 ts_ns=0 order_ref=1 exec_shares=40 match=1",
             "115 D stock_locate=0 tracking=0 ts_ns=0 order_ref=1",
         ])
-        self.assertEqual(list(iter_trace(self.stream)), lines)  # deterministic
+        # the same input traces to the same lines
+        self.assertEqual(list(iter_trace(iter_messages(self.stream))), lines)
 
     def test_framed_offsets_and_cli(self):
         msgs = [self.stream[0:12], self.stream[12:48]]
@@ -1117,7 +1160,7 @@ class TestTrace(unittest.TestCase):
         self.assertEqual(len(lines), 3)
 
     def test_book_lines_follow_book_messages_only(self):
-        lines = list(iter_trace(self.stream, book=True))
+        lines = list(iter_trace(iter_messages(self.stream), book=True))
         self.assertEqual(len(lines), 5 + 4)  # S does not touch the book
         self.assertEqual(lines[2], "#12 book AAPL bid=301500@100 ask=-")
         self.assertEqual(lines[4], "#48 book AAPL bid=301500@100 ask=301700@50")
@@ -1125,7 +1168,7 @@ class TestTrace(unittest.TestCase):
         self.assertEqual(lines[8], "#115 book AAPL bid=- ask=301700@50")
 
     def test_unknown_order_has_no_book_line(self):
-        lines = list(iter_trace(builders.order_delete(1), book=True))
+        lines = list(iter_trace(iter_messages(builders.order_delete(1)), book=True))
         self.assertEqual(lines, ["0 D stock_locate=0 tracking=0 ts_ns=0 order_ref=1"])
 
     def test_cli_errors(self):
@@ -1150,6 +1193,186 @@ class TestTrace(unittest.TestCase):
     def test_format_message_keeps_raw_integers(self):
         self.assertEqual(format_message(parse_message(builders.broken_trade(7), 0)),
                          "0 B stock_locate=0 tracking=0 ts_ns=0 match=7")
+
+
+def load_fetch_script():
+    """Import scripts/fetch_sample_head.py as a module (it is not a package)."""
+    path = os.path.join(ROOT, "scripts", "fetch_sample_head.py")
+    spec_obj = importlib.util.spec_from_file_location("fetch_sample_head", path)
+    module = importlib.util.module_from_spec(spec_obj)
+    spec_obj.loader.exec_module(module)
+    return module
+
+
+class TestStream(unittest.TestCase):
+    """iter_chunks: the same messages whatever way the bytes arrive."""
+
+    def setUp(self):
+        self.msgs = [builders.system_event("O"), builders.stock_directory("AAPL"),
+                     opaque("I"), builders.add_order(1, "B", 100, "AAPL", 301500),
+                     opaque("N"), builders.order_executed(1, 40, 1), opaque("h"),
+                     builders.order_delete(1), builders.cross_trade(0, "TSLA", 1, 2)]
+        # (bytes, is BinaryFILE): raw, real length prefixes, zero prefixes
+        self.layouts = [(b"".join(self.msgs), False),
+                        (binaryfile(self.msgs), True),
+                        (binaryfile(self.msgs, zero=True), True)]
+
+    def reference(self, data, framed):
+        return list(iter_binaryfile(data) if framed else iter_messages(data))
+
+    def test_every_two_way_split(self):
+        for data, framed in self.layouts:
+            expected = self.reference(data, framed)
+            for cut in range(len(data) + 1):
+                with self.subTest(framed=framed, cut=cut):
+                    self.assertEqual(list(iter_chunks([data[:cut], data[cut:]])),
+                                     expected)
+
+    def test_one_byte_at_a_time_with_empty_chunks_mixed_in(self):
+        for data, framed in self.layouts:
+            expected = self.reference(data, framed)
+            singles = [data[i:i + 1] for i in range(len(data))]
+            chunks = [b"", b""] + [c for s in singles for c in (s, b"")] + [b""]
+            self.assertEqual(list(iter_chunks(chunks)), expected)
+
+    def test_random_chunking_matches_the_buffer_readers(self):
+        rng = random.Random(4242)
+        for _ in range(300):
+            parts = [random_decoded(rng)[0] for _ in range(rng.randrange(1, 15))]
+            for data, framed in ((b"".join(parts), False),
+                                 (binaryfile(parts), True),
+                                 (binaryfile(parts, zero=True), True)):
+                expected = self.reference(data, framed)
+                chunks, pos = [], 0
+                while pos < len(data):
+                    step = rng.randrange(1, 40)
+                    chunks.append(data[pos:pos + step])
+                    pos += step
+                self.assertEqual(list(iter_chunks(chunks)), expected)
+
+    def test_framing_is_detected_from_the_first_byte(self):
+        for data, framed in self.layouts:
+            self.assertEqual(list(iter_chunks([data])), self.reference(data, framed))
+        self.assertEqual(list(iter_chunks([])), [])
+
+    def test_truncated_tail_raises(self):
+        for data, framed in self.layouts:
+            for cut in (1, len(data) - 1):
+                with (self.subTest(framed=framed, cut=cut),
+                      self.assertRaisesRegex(ItchParserError, "truncated stream")):
+                    list(iter_chunks([data[:cut]]))
+
+    def test_end_of_session_marker(self):
+        data = binaryfile(self.msgs) + b"\x00\x00"
+        self.assertEqual([m["type"] for m in iter_chunks([data])],
+                         ["S", "R", "I", "A", "N", "E", "h", "D", "Q"])
+        single = [data[i:i + 1] for i in range(len(data))]
+        self.assertEqual(len(list(iter_chunks(single))), 9)
+        with self.assertRaises(ItchParserError):
+            list(iter_chunks([binaryfile(self.msgs) + b"\x00\x00\x00"]))
+
+    def test_bad_records_are_reported_with_stream_offsets(self):
+        with self.assertRaisesRegex(ItchParserError, "at offset 12"):
+            list(iter_chunks([self.msgs[0] + b"\x01" + b"\x00" * 20]))
+        with self.assertRaisesRegex(ItchParserError, "at offset 16"):
+            list(iter_chunks([b"\x00", b"\x0c", self.msgs[0],
+                              b"\x00\x0c\x02" + b"\x00" * 20]))
+        bad = b"\x00\x0d" + self.msgs[0] + b"\x00"  # length 13 for a 12-byte 'S'
+        with self.assertRaisesRegex(ItchParserError, "disagrees"):
+            list(iter_chunks([bad[:5], bad[5:]]))
+
+    def test_gzip_file_chunks(self):
+        data = b"".join(self.msgs)
+        with tempfile.TemporaryDirectory() as tmp:
+            raw = os.path.join(tmp, "a.itch")
+            with open(raw, "wb") as f:
+                f.write(data)
+            with gzip.open(raw + ".gz", "wb") as f:
+                f.write(data)
+            self.assertEqual(b"".join(iter_file_chunks(raw)), data)
+            self.assertEqual(b"".join(iter_file_chunks(raw + ".gz")), data)
+            self.assertEqual(b"".join(iter_file_chunks(raw + ".gz", chunk_size=3)),
+                             data)
+            self.assertEqual(
+                [m["type"] for m in iter_chunks(iter_file_chunks(raw + ".gz", 5))],
+                [m["type"] for m in iter_messages(data)])
+            with open(os.path.join(tmp, "bad.gz"), "wb") as f:
+                f.write(b"\x1f\x8b\x08\x00junk junk junk")
+            with self.assertRaises(OSError):
+                list(iter_file_chunks(os.path.join(tmp, "bad.gz")))
+
+
+class TestTradeTape(unittest.TestCase):
+    def test_prints_by_the_spec_rules(self):
+        r = MarketReplay()
+        r.apply_stream(
+            builders.add_order(1, "S", 100, "AAPL", 301500)             # resting
+            + builders.order_executed(1, 40, 11)                        # E
+            + builders.order_executed_price(1, 30, 12, "Y", 301400)     # C, printable
+            + builders.order_executed_price(1, 30, 13, "N", 301400)     # C, hidden
+            + builders.trade_non_cross(0, "B", 50, "AAPL", 301550, 14)  # P
+            + builders.cross_trade(1000, "AAPL", 301600, 15)            # Q bulk
+            + builders.cross_trade(0, "AAPL", 301600, 16)               # Q empty
+            + builders.broken_trade(14)                                 # undo P
+            + builders.broken_trade(99)                                 # no such print
+        )
+        tape = r.tape
+        self.assertEqual(tape.shares, {"AAPL": 40 + 30 + 1000})
+        self.assertEqual(tape.turnover,
+                         {"AAPL": 40 * 301500 + 30 * 301400 + 1000 * 301600})
+        self.assertEqual(tape.prints, {"AAPL": 3})
+        self.assertEqual(tape.vwap("AAPL"),
+                         (40 * 301500 + 30 * 301400 + 1000 * 301600) // 1070)
+        self.assertIsNone(tape.vwap("MSFT"))
+        self.assertEqual((tape.broken, tape.unmatched_broken, tape.unpriced),
+                         (2, 1, 0))
+        assert_book_consistent(self, r.book)
+
+    def test_broken_execution_is_reversed(self):
+        r = MarketReplay()
+        r.apply_stream(builders.add_order(1, "B", 100, "AAPL", 301500)
+                       + builders.order_executed(1, 25, 5))
+        self.assertEqual(r.tape.shares, {"AAPL": 25})
+        r.apply(parse_message(builders.broken_trade(5), 0))
+        self.assertEqual(r.tape.shares, {"AAPL": 0})
+        self.assertEqual(r.tape.turnover, {"AAPL": 0})
+        self.assertEqual(r.tape.prints, {"AAPL": 0})
+        self.assertIsNone(r.tape.vwap("AAPL"))
+
+    def test_execution_of_an_unknown_order_is_unpriced(self):
+        r = MarketReplay()
+        r.apply_stream(builders.order_executed(7, 10, 1)
+                       + builders.order_executed_price(7, 10, 2, "Y", 301500))
+        self.assertEqual((r.tape.shares, r.tape.unpriced), ({}, 2))
+        self.assertEqual(counters(r.book), (2, 0, 0, 0))
+
+    def test_tape_alone(self):
+        tape = TradeTape()
+        tape.add("AAPL", 100, 301500, 1)
+        tape.add("AAPL", 300, 301700, 2)
+        tape.add("TSLA", 10, 250000, 3)
+        tape.add(None, 5, 1, 4)
+        self.assertEqual(tape.vwap("AAPL"), (301500 * 100 + 301700 * 300) // 400)
+        self.assertEqual(tape.vwap("TSLA"), 250000)
+        self.assertEqual(tape.unpriced, 1)
+        tape.remove(1)
+        self.assertEqual(tape.vwap("AAPL"), 301700)
+        tape.remove(1)  # already removed: counted, but nothing to undo
+        self.assertEqual((tape.broken, tape.unmatched_broken), (2, 1))
+
+
+class TestFetchHead(unittest.TestCase):
+    def test_trim_to_record_cuts_the_partial_tail(self):
+        mod = load_fetch_script()
+        data = binaryfile([builders.system_event("O"),
+                           builders.add_order(1, "B", 1, "AAPL", 1)])
+        for tail in (b"", b"\x00", b"\x00\x24", b"\x00\x24A\x00\x00",
+                     data[:5], b"\x00\x00"):
+            with self.subTest(tail=tail):
+                self.assertEqual(mod.trim_to_record(data + tail), (data, 2))
+        self.assertEqual(mod.DEFAULT_URL,
+                         "https://emi.nasdaq.com/ITCH/Nasdaq%20ITCH/"
+                         "01302019.NASDAQ_ITCH50.gz")
 
 
 class TestConventions(unittest.TestCase):
